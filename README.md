@@ -9,6 +9,9 @@
 - 每个事务的结局（已提交 / 已回滚 / 40001 中止）；
 - 两轮事务都结束后，核对查询查到的最终数据。
 
+页面还有第二个页签**设备周期升级（整秒 ↔ 毫秒）**：用一份只存整秒的旧设备表演示
+升级为按毫秒读写、旧程序仍照常读写，见下文。
+
 每步有两种推进方式：
 
 | 模式 | 含义 |
@@ -70,6 +73,39 @@ COMMIT;
    永远轮不到 → 本轮超时，引擎取消卡住的语句并回滚两个事务，余额保持 1000。
    超时后立刻重跑，仍从初始数据开始。
 
+## 设备采样周期升级演示（整秒 ↔ 毫秒）
+
+页面顶部第二个页签。演示一份**只存整秒**的旧设备表升级为按**毫秒**读写、且旧程序不改代码继续可用。
+
+**结构**（`app/compat.py`，页面上可展开完整 SQL）：
+
+1. 升级前：`device(id, name, sample_period_sec)`，只存整秒，约束 `>= 1`；
+2. 升级：`ALTER TABLE device RENAME TO device_ms`、`sample_period_sec → sample_period_ms`
+   （`bigint`，旧数据 ×1000），约束改为 `sample_period_ms >= 1000`（最短仍是一秒）；
+3. 兼容层：在原表名、原列名上建视图 `device(id, name, sample_period_sec)`：
+   `sample_period_sec = sample_period_ms / 1000`（整数除法，舍去不足一秒的部分），
+   配 `INSTEAD OF` 触发器承担旧版写入。
+
+**写入语义**（触发器实现）：
+
+| 旧版写入 | 结果 |
+| --- | --- |
+| 写回的秒数 = 提交时该行的整秒读数（`sample_period_ms / 1000`） | 保留 `sample_period_ms`，余下毫秒不清零（“照原值保存”） |
+| 写回其他秒数 | 按整秒生效：`sample_period_ms = 秒数 * 1000` |
+| `INSERT` / `DELETE` | 直接落到 `device_ms`（INSERT 按整秒 ×1000，DELETE 删物理行） |
+
+两种读法都来自同一行 `device_ms`，读旧视图只是对同一列做整除，所以**每次提交后**
+必然满足 `old_sec == new_ms // 1000`。页面每次保存后都在一个 `REPEATABLE READ`
+只读快照里分别查询旧视图和新表（两条 SQL、同一已提交快照），核对“那一刻”两种读法
+对应同一个周期，不会因为两次查询之间别人又提交一次而误报。
+
+**两个编辑入口**：左边旧版 `device`，右边新版 `device_ms`，各自一个“保存”按钮、各自独立提交，
+交替点击即可复现交错保存。另有：
+
+- **重放升级**：从“旧整秒表”重新执行一遍升级（`/api/compat/reset`）；
+- **一键演示**：13 步预置交错保存（`/api/compat/interleave`），每步提交后核对两种读法；
+- **只读核对**：随时用两种读法读一遍（`/api/compat/check`）。
+
 ## 自测
 
 栈起来之后，在容器里跑端到端自测（覆盖：写偏斜两种结局、锁等待的阻塞确认与解除、
@@ -78,6 +114,7 @@ COMMIT;
 ```bash
 docker compose up -d --build
 docker compose exec web python tests/selftest.py
+docker compose exec web python tests/compat_selftest.py
 ```
 
 也可以对着任意可达的 PostgreSQL 跑：
@@ -85,7 +122,13 @@ docker compose exec web python tests/selftest.py
 ```bash
 pip install -r app/requirements.txt
 PGHOST=... PGDATABASE=... PGUSER=... PGPASSWORD=... python tests/selftest.py
+PGHOST=... PGDATABASE=... PGUSER=... PGPASSWORD=... python tests/compat_selftest.py
 ```
+
+`tests/compat_selftest.py` 覆盖：升级后旧表名/旧列名可读且旧数据（5 s / 10 s）折算正确；
+新版写 5500 ms 后旧版读到 5 s；旧版照原值写回 5 s 后仍是 5500 ms；旧版写其他秒数按整秒生效；
+13 步交错保存每步提交后两种读法一致；新版 < 1000 ms 与旧版 < 1 s 均被拒绝（23514）；
+旧版 INSERT/DELETE 落到新表。
 
 ## 实现要点
 
@@ -96,9 +139,11 @@ PGHOST=... PGDATABASE=... PGUSER=... PGPASSWORD=... python tests/selftest.py
 - 事务结局以服务器命令标签为准：`COMMIT` 一个已失败的事务时 PostgreSQL 实际返回
   `ROLLBACK`，页面会如实显示为回滚；`40001` / `40P01` 记为“已中止”。
 - `app/script_parser.py`：`@A complete` / `@B blocked` 头部解析，带行号报错。
-- `app/main.py`：Flask 页面与 `/api/run`。所有请求共用一个沙箱库，同一时刻只允许
-  一轮实验在跑（其余请求收到 409）。
-- `tests/selftest.py`：上面的端到端自测。
+- `app/main.py`：Flask 页面、`/api/run`（并发实验）与 `/api/compat/*`（设备周期演示）。
+  并发实验同一时刻只允许一轮在跑（其余请求收到 409）；兼容演示用独立的锁，
+  与并发实验互不阻塞（两者使用不同的表）。
+- `app/compat.py`：升级 SQL、旧版兼容视图/触发器、交错保存演示与两种读法的核对。
+- `tests/selftest.py` / `tests/compat_selftest.py`：上面的两组自测。
 
 ## 限制与说明
 
@@ -107,3 +152,10 @@ PGHOST=... PGDATABASE=... PGUSER=... PGPASSWORD=... python tests/selftest.py
 - 单步可含多条语句，但只展示最后一条的结果；
 - 初始数据 SQL 在 `postgres` 超级用户下执行，能力不设限——这是本地沙箱，不是多租户服务；
 - 数据不持久化：每轮重置，容器删除即清空。
+- 设备周期演示的已知限制：单表视图是自动可更新视图，`SELECT ... FOR UPDATE` 与
+  `UPDATE` 都会锁住底层 `device_ms` 行（实测 `SELECT * FROM device FOR UPDATE` 能挡住
+  新版对同一行的写入）；`INSERT ... ON CONFLICT` 不适用于视图（没有唯一约束）；
+  旧版 `INSERT` 必须写明 `sample_period_sec`（视图上没定义默认值，触发器在 `BEFORE`
+  阶段也拿不到默认值，缺列会按 NULL 被拒绝）；旧版读到的是**已提交的**整秒读数，
+  若两个入口在未提交事务里互相等待，需要业务层自己用行锁/版本号约束——本演示保证的是
+  “每次提交后两种读法对应同一周期”。

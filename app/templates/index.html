@@ -61,6 +61,29 @@
   #status { color: var(--muted); }
   .error-banner { background: var(--bad-bg); color: var(--bad); border: 1px solid var(--bad);
                   border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; }
+  nav.tabs { display: flex; gap: 6px; padding: 0 24px; margin-top: 14px; }
+  nav.tabs button { background: transparent; color: var(--muted); border: 1px solid transparent;
+                    border-bottom: 2px solid transparent; border-radius: 6px 6px 0 0;
+                    padding: 7px 14px; font-size: 14px; }
+  nav.tabs button.active { color: var(--accent); background: var(--panel);
+                           border-color: var(--line); border-bottom-color: var(--panel); }
+  .view[hidden] { display: none; }
+  .entry-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 820px) { .entry-grid { grid-template-columns: 1fr; } }
+  .entry { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; background: #fbfbfc; }
+  .entry h3 { margin: 0 0 4px; font-size: 14px; }
+  .entry textarea { min-height: 84px; background: #fff; }
+  .entry code.inline { font-size: 11.5px; }
+  .state-ok { color: var(--ok); font-weight: 600; }
+  .state-bad { color: var(--bad); font-weight: 600; }
+  .state-muted { color: var(--muted); }
+  .sql-details { margin-top: 10px; }
+  .sql-details summary { cursor: pointer; color: var(--accent); font-size: 13px; }
+  .sql-details pre { background: #f1f3f6; border-radius: 6px; padding: 8px 10px;
+                     overflow: auto; font: 12px/1.45 ui-monospace, Menlo, Consolas, monospace; }
+  .steps-table td.num, .steps-table th.num { text-align: right; }
+  .side-old { color: #7c3aed; font-weight: 700; }
+  .side-new { color: #0d9488; font-weight: 700; }
 </style>
 </head>
 <body>
@@ -69,7 +92,12 @@
   <p>同一组双会话交错 SQL，从相同初始数据出发，分别在 <b>READ COMMITTED</b> 与
      <b>SERIALIZABLE</b> 下各跑一轮，对比事务结局与最终数据。改隔离级别之前，先看看数据会变成什么样。</p>
 </header>
+<nav class="tabs">
+  <button type="button" data-view="sandbox" class="active">隔离级别沙箱</button>
+  <button type="button" data-view="compat">设备周期升级（整秒 ↔ 毫秒）</button>
+</nav>
 <main>
+<section class="view" id="view-sandbox">
   <section class="panel">
     <div class="row" style="margin-top:0">
       <label for="preset"><b>样例：</b></label>
@@ -102,6 +130,70 @@
   </section>
 
   <section id="results"></section>
+</section>
+
+<section class="view" id="view-compat" hidden>
+  <section class="panel">
+    <p class="hint" style="margin-top:0">
+      演示一份只存<b>整秒</b>的旧设备表如何升级为按<b>毫秒</b>读写：物理表
+      <code class="inline">device_ms.sample_period_ms</code> 是唯一数据来源（最短 1000 毫秒）；
+      旧程序仍用原表名 <code class="inline">device</code>、原列名
+      <code class="inline">sample_period_sec</code> 读写，读取时舍去不足一秒的部分。
+      旧程序写回该行当前的整秒读数时，余下的毫秒保留；写入其他秒数则按整秒生效。
+      两个入口每提交一次，页面都会用两种读法分别查一遍并核对同一个周期。
+    </p>
+
+    <div class="row" style="margin-top:0">
+      <button type="button" id="compatReset" class="secondary">重放升级（旧整秒表 → 新毫秒表）</button>
+      <button type="button" id="compatInterleave">一键演示：新版写毫秒 → 旧版照原值保存</button>
+      <button type="button" id="compatCheck" class="secondary">只读核对</button>
+      <span id="compatStatus" class="hint"></span>
+    </div>
+
+    <div class="entry-grid" style="margin-top:12px">
+      <div class="entry">
+        <h3 class="side-old">旧版入口 · device</h3>
+        <div class="hint">
+          原表名 / 原列名，只认整秒（≥ 1）。读取 = <code class="inline">sample_period_ms / 1000</code>。
+        </div>
+        <textarea id="compatOldSql" spellcheck="false"></textarea>
+        <div class="row">
+          <button type="button" id="compatSaveOld">旧版保存（device）</button>
+        </div>
+        <div class="hint">示例：<code class="inline">UPDATE device SET sample_period_sec = 5 WHERE id = 1;</code></div>
+      </div>
+      <div class="entry">
+        <h3 class="side-new">新版入口 · device_ms</h3>
+        <div class="hint">
+          毫秒列 <code class="inline">sample_period_ms</code>，最短 1000 毫秒（1 秒）。
+        </div>
+        <textarea id="compatNewSql" spellcheck="false"></textarea>
+        <div class="row">
+          <button type="button" id="compatSaveNew">新版保存（device_ms）</button>
+        </div>
+        <div class="hint">示例：<code class="inline">UPDATE device_ms SET sample_period_ms = 5500 WHERE id = 1;</code></div>
+      </div>
+    </div>
+
+    <div class="hint" style="margin-top:8px">
+      两个入口各自提交、互不打包：交替点击两个“保存”即可手工做交错保存。
+      旧版 SQL 也可以写 <code class="inline">INSERT</code> / <code class="inline">DELETE</code>，
+      同样落到 <code class="inline">device_ms</code> 上。
+    </div>
+
+    <details class="sql-details">
+      <summary>升级用的 SQL（与页面上的演示完全一致）</summary>
+      <h3 class="sub">0. 清理上一次演示</h3>
+      <pre id="compatResetSql"></pre>
+      <h3 class="sub">1. 升级前：旧表只存整秒</h3>
+      <pre id="compatOldSchemaSql"></pre>
+      <h3 class="sub">2. 升级：原表改毫秒 + 旧版兼容视图 / 触发器</h3>
+      <pre id="compatMigrationSql"></pre>
+    </details>
+  </section>
+
+  <section id="compatResults"></section>
+</section>
 </main>
 
 <script>
@@ -291,6 +383,214 @@ async function run() {
 $("loadPreset").addEventListener("click", () => fillPreset(Number($("preset").value)));
 $("preset").addEventListener("change", () => fillPreset(Number($("preset").value)));
 $("run").addEventListener("click", run);
+
+// ---- 页签 ----
+const TABS = document.querySelectorAll("nav.tabs button");
+function showView(name) {
+  TABS.forEach((b) => b.classList.toggle("active", b.dataset.view === name));
+  document.querySelectorAll(".view").forEach((v) => {
+    v.hidden = v.id !== "view-" + name;
+  });
+  if (name === "compat") compatRefresh().catch(showCompatError);
+}
+TABS.forEach((b) => b.addEventListener("click", () => showView(b.dataset.view)));
+
+// ---- 设备周期升级演示 ----
+function compatRowsTable(rows) {
+  const table = el("table", "mini");
+  const head = el("tr");
+  ["id", "name", "旧版读 sample_period_sec", "新版读 sample_period_ms", "余下毫秒", "两种读法"]
+    .forEach((t, i) => head.appendChild(el("th", i >= 2 && i <= 4 ? "num" : null, t)));
+  table.appendChild(head);
+  rows.forEach((r) => {
+    const tr = el("tr");
+    tr.appendChild(el("td", null, String(r.id)));
+    tr.appendChild(el("td", null, r.name));
+    tr.appendChild(el("td", "num", r.present_old ? (r.old_sec + " s") : "（旧版不可见）"));
+    tr.appendChild(el("td", "num", r.present_new ? (r.new_ms + " ms") : "（已删除）"));
+    tr.appendChild(el("td", "num", r.remainder_ms === null ? "—" : String(r.remainder_ms)));
+    const td = el("td");
+    td.appendChild(el("span", r.consistent ? "state-ok" : "state-bad",
+      r.consistent ? "对应同一周期" : "不一致"));
+    tr.appendChild(td);
+    table.appendChild(tr);
+  });
+  return table;
+}
+
+function compatErrorText(result) {
+  if (!result) return "";
+  return result.error ? ((result.pgcode ? result.pgcode + " " : "") + result.error) : "";
+}
+
+function renderCompatState(state) {
+  const box = el("div", "round");
+  const h2 = el("h2");
+  h2.appendChild(el("span", null, "提交后核对"));
+  if (!state.initialized) {
+    h2.appendChild(el("span", "badge neutral", "尚未升级"));
+    box.appendChild(h2);
+    const err = compatErrorText(state.old) || compatErrorText(state.new);
+    box.appendChild(el("div", "muted",
+      err ? ("当前库还不是演示结构：" + err) : "点击“重放升级”开始。"));
+    return box;
+  }
+  h2.appendChild(el("span", "badge " + (state.consistent ? "ok" : "bad"),
+    state.consistent ? "两种读法一致" : "两种读法不一致"));
+  box.appendChild(h2);
+  box.appendChild(compatRowsTable(state.rows));
+  box.appendChild(el("div", "hint",
+    "旧版秒数与新版毫秒数在同一个只读快照里读出（模拟“提交后”那一刻）；"
+    + "核对条件：旧版读数 = 新版毫秒数 ÷ 1000（向下取整）。"));
+  return box;
+}
+
+function renderCompatSave(data, titleText) {
+  const box = el("div", "round");
+  const h2 = el("h2");
+  h2.appendChild(el("span", null, titleText || "本次保存"));
+  if (data.sides.length) {
+    h2.appendChild(el("span", "badge " + (data.all_ok ? "ok" : "bad"),
+      data.all_ok ? "提交成功且两种读法一致" : "有步骤失败或不一致"));
+  }
+  box.appendChild(h2);
+  data.sides.forEach((side) => {
+    const card = el("div", "entry");
+    const title = el("h3");
+    title.appendChild(el("span", side.side === "old" ? "side-old" : "side-new",
+      side.side === "old" ? "旧版入口" : "新版入口"));
+    card.appendChild(title);
+    card.appendChild(sqlBlock(side.sql));
+    const r = side.result;
+    const line = el("div", r.ok ? "state-ok" : "state-bad",
+      r.ok ? ("已提交（" + (r.status || "OK") + "）") : ("失败：" + compatErrorText(r)));
+    card.appendChild(line);
+    box.appendChild(card);
+  });
+  box.appendChild(renderCompatState(data.state));
+  return box;
+}
+
+function renderInterleave(data) {
+  const box = el("div", "round");
+  const h2 = el("h2");
+  h2.appendChild(el("span", null, "新版写毫秒 → 旧版照原值保存（交错保存）"));
+  h2.appendChild(el("span", "badge " + (data.ok ? "ok" : "bad"),
+    data.ok ? "全部通过" : "有步骤不符合预期"));
+  box.appendChild(h2);
+  if (data.reset && !data.reset.ok) {
+    box.appendChild(el("div", "error-banner", "重放升级失败：" + compatErrorText(data.reset)));
+    return box;
+  }
+
+  const table = el("table", "mini steps-table");
+  const head = el("tr");
+  ["#", "入口", "SQL", "预期毫秒", "实际毫秒", "旧版读数", "余下毫秒", "两种读法"]
+    .forEach((t, i) => head.appendChild(el("th", i >= 3 && i <= 6 ? "num" : null, t)));
+  table.appendChild(head);
+  data.steps.forEach((s) => {
+    const tr = el("tr");
+    tr.appendChild(el("td", null, String(s.index)));
+    tr.appendChild(el("td", null, s.side === "old" ? "旧版" : "新版"));
+    const tdSql = el("td");
+    tdSql.appendChild(sqlBlock(s.sql));
+    tdSql.appendChild(el("div", "muted", s.why));
+    tr.appendChild(tdSql);
+    tr.appendChild(el("td", "num", String(s.expect_ms)));
+    const okCell = el("td", "num");
+    okCell.appendChild(el("span", s.ok ? "state-ok" : "state-bad", String(s.actual_ms)));
+    tr.appendChild(okCell);
+    tr.appendChild(el("td", "num", s.old_sec === null ? "—" : s.old_sec + " s"));
+    tr.appendChild(el("td", "num", s.remainder_ms === null ? "—" : String(s.remainder_ms)));
+    tr.appendChild(el("td", null, s.consistent ? "对应同一周期" : "不一致"));
+    if (!s.result.ok) {
+      const err = el("tr");
+      const td = el("td");
+      td.colSpan = 8;
+      td.appendChild(el("span", "err", compatErrorText(s.result)));
+      err.appendChild(td);
+      table.appendChild(tr);
+      table.appendChild(err);
+      return;
+    }
+    table.appendChild(tr);
+  });
+  box.appendChild(table);
+  if (data.state) box.appendChild(renderCompatState(data.state));
+  return box;
+}
+
+async function compatPost(url, body) {
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}),
+  });
+  const data = await resp.json();
+  if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
+  return data;
+}
+
+function showCompatError(e) {
+  $("compatStatus").textContent = String(e && e.message ? e.message : e);
+}
+
+async function compatRefresh() {
+  const resp = await fetch("/api/compat");
+  const data = await resp.json();
+  $("compatResetSql").textContent = data.reset_prefix_sql;
+  $("compatOldSchemaSql").textContent = data.old_schema_sql;
+  $("compatMigrationSql").textContent = data.migration_sql;
+  if ($("compatOldSql").value === "") $("compatOldSql").value = data.default_old_sql;
+  if ($("compatNewSql").value === "") $("compatNewSql").value = data.default_new_sql;
+  $("compatResults").textContent = "";
+  $("compatResults").appendChild(renderCompatState(data.state));
+}
+
+async function compatAction(button, label, fn, titleText) {
+  button.disabled = true;
+  $("compatStatus").textContent = label + "……";
+  try {
+    const data = await fn();
+    $("compatResults").textContent = "";
+    $("compatResults").appendChild(data.__interleave ? renderInterleave(data)
+                                                   : renderCompatSave(data, titleText));
+  } catch (e) {
+    showCompatError(e);
+  } finally {
+    button.disabled = false;
+    $("compatStatus").textContent = "";
+  }
+}
+
+$("compatReset").addEventListener("click", () => compatAction($("compatReset"), "重放升级", async () => {
+  const data = await compatPost("/api/compat/reset");
+  if (!data.reset.ok) {
+    throw new Error("重放升级失败：" + compatErrorText(data.reset));
+  }
+  return { sides: [], all_ok: true, state: data.state };
+}, "重放升级"));
+$("compatCheck").addEventListener("click", () => compatAction($("compatCheck"), "核对", async () => {
+  const data = await compatPost("/api/compat/check");
+  return { sides: [], all_ok: data.state.consistent, state: data.state };
+}, "只读核对"));
+// 两个入口各自提交：只发自己那一边的 SQL，另一边留空
+$("compatSaveOld").addEventListener("click", () => compatAction($("compatSaveOld"), "旧版保存", () =>
+  compatPost("/api/compat/save", {
+    old_sql: $("compatOldSql").value,
+    new_sql: "",
+  })));
+$("compatSaveNew").addEventListener("click", () => compatAction($("compatSaveNew"), "新版保存", () =>
+  compatPost("/api/compat/save", {
+    old_sql: "",
+    new_sql: $("compatNewSql").value,
+  })));
+$("compatInterleave").addEventListener("click", () => compatAction($("compatInterleave"), "演示", async () => {
+  const data = await compatPost("/api/compat/interleave");
+  data.__interleave = true;
+  return data;
+}));
+
 loadPresets().catch((e) => { $("status").textContent = "样例加载失败：" + e; });
 </script>
 </body>
